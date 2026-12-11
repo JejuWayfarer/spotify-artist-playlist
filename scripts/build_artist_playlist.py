@@ -6,17 +6,17 @@ from __future__ import annotations
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import json
 import os
 from pathlib import Path
+import random
 import re
 import sys
 import threading
 import time
 import unicodedata
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
 
 SPOTIFY_API_BASE = "https://api.spotify.com/v1"
@@ -121,8 +121,152 @@ def filter_dedup_sort_tracks(
     return deduped
 
 
+class _ConnectionPool:
+    """Thread-local HTTPS Keep-Alive connection pool with single reconnect retry."""
+
+    _RETRIABLE_ERRORS = (
+        http.client.RemoteDisconnected,
+        ConnectionResetError,
+        BrokenPipeError,
+        http.client.HTTPException,
+        OSError,
+    )
+
+    _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+
+    def __init__(self, timeout: float = 20.0) -> None:
+        self.timeout = timeout
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._all_conns: set[http.client.HTTPSConnection] = set()
+        self._generation = 0
+
+    def _get_thread_conns(
+        self,
+    ) -> dict[tuple[str, int | None], http.client.HTTPSConnection]:
+        with self._lock:
+            gen = self._generation
+        conns = getattr(self._local, "conns", None)
+        local_gen = getattr(self._local, "generation", -1)
+        if conns is None or local_gen != gen:
+            conns = {}
+            self._local.conns = conns
+            self._local.generation = gen
+        return conns
+
+    def _open(self, host: str, port: int | None) -> http.client.HTTPSConnection:
+        conn = http.client.HTTPSConnection(host, port=port, timeout=self.timeout)
+        with self._lock:
+            self._all_conns.add(conn)
+        return conn
+
+    def _discard(self, key: tuple[str, int | None]) -> None:
+        conns = self._get_thread_conns()
+        conn = conns.pop(key, None)
+        if conn is not None:
+            with self._lock:
+                self._all_conns.discard(conn)
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close_all(self) -> None:
+        """Close all tracked HTTPS connections across threads."""
+        with self._lock:
+            conns = list(self._all_conns)
+            self._all_conns.clear()
+            self._generation += 1
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        local_conns = getattr(self._local, "conns", None)
+        if local_conns is not None:
+            local_conns.clear()
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, str, dict[str, str], bytes]:
+        """Execute an HTTP request reusing the thread-local Keep-Alive connection."""
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname or ""
+        port = parsed.port
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        key = (host, port)
+        req_headers = dict(headers or {})
+        req_headers.setdefault("Connection", "keep-alive")
+        can_retry = method.upper() in self._IDEMPOTENT_METHODS
+        max_attempts = 2 if can_retry else 1
+
+        for attempt in range(max_attempts):
+            conns = self._get_thread_conns()
+            conn = conns.get(key)
+            if conn is None:
+                conn = self._open(host, port)
+                conns[key] = conn
+            try:
+                conn.request(method, path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                status = int(resp.status)
+                reason = resp.reason or ""
+                will_close = getattr(resp, "will_close", False) or (
+                    resp_headers.get("connection", "").lower() == "close"
+                )
+                if will_close:
+                    self._discard(key)
+                return status, reason, resp_headers, raw
+            except self._RETRIABLE_ERRORS:
+                self._discard(key)
+                if attempt == max_attempts - 1:
+                    raise
+        raise RuntimeError("Unreachable")
+
+
+class _RateLimitGate:
+    """Thread-safe global cooldown gate for Spotify 429 Retry-After backoff."""
+
+    def __init__(self, jitter_range: tuple[float, float] = (0.05, 0.25)) -> None:
+        self._lock = threading.Lock()
+        self._cooldown_until: float = 0.0
+        self._jitter_range = jitter_range
+
+    def wait_if_needed(self) -> None:
+        """Sleep until any active global rate-limit cooldown has elapsed."""
+        seen_target = 0.0
+        while True:
+            with self._lock:
+                target = self._cooldown_until
+            if target <= seen_target:
+                return
+            remaining = target - time.monotonic()
+            if remaining <= 0:
+                return
+            seen_target = target
+            time.sleep(remaining)
+
+    def trigger(self, retry_after: float) -> float:
+        """Set or extend the global cooldown across all worker threads."""
+        jitter = random.uniform(*self._jitter_range)
+        delay = max(float(retry_after), 0.1) + jitter
+        with self._lock:
+            target = time.monotonic() + delay
+            if target > self._cooldown_until:
+                self._cooldown_until = target
+        return delay
+
+
 class SpotifyClient:
-    """Minimal pure-stdlib Spotify Web API client with OAuth refresh and rate-limit retry."""
+    """Minimal pure-stdlib Spotify Web API client with Keep-Alive, OAuth refresh, and global rate-limit retry."""
 
     def __init__(self, creds_dir: str | Path | None = None) -> None:
         self.creds_dir = Path(creds_dir) if creds_dir is not None else DEFAULT_CREDS_DIR
@@ -133,6 +277,12 @@ class SpotifyClient:
         self.client_secret: str = ""
         self._extra_creds: dict[str, Any] = {}
         self._refresh_lock = threading.Lock()
+        self._pool = _ConnectionPool(timeout=20.0)
+        self._rate_gate = _RateLimitGate()
+
+    def close(self) -> None:
+        """Close all pooled HTTP connections."""
+        self._pool.close_all()
 
     def load_credentials(self) -> None:
         """Load OAuth tokens and client credentials from creds_dir without logging secrets."""
@@ -181,13 +331,20 @@ class SpotifyClient:
             "refresh_token": self.refresh_token,
             "expires_at": self.expires_at,
         }
-        fd = os.open(creds_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        tmp_path = (
+            self.creds_dir
+            / f".credentials.json.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
                 f.write("\n")
-        finally:
-            os.chmod(creds_path, 0o600)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, creds_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     def refresh_access_token(self, failed_token: str | None = None) -> str:
         """Refresh the OAuth access token and persist credentials.json with 0600 mode."""
@@ -204,21 +361,19 @@ class SpotifyClient:
                     "refresh_token": self.refresh_token,
                 }
             ).encode("utf-8")
-            req = urllib.request.Request(
+            status, _reason, _headers, raw = self._pool.request(
+                "POST",
                 SPOTIFY_TOKEN_URL,
-                data=body,
-                method="POST",
+                body=body,
                 headers={
                     "Authorization": f"Basic {basic}",
                     "Content-Type": "application/x-www-form-urlencoded",
                 },
             )
-            try:
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-            except urllib.error.HTTPError as exc:
-                raise SpotifyAPIError(exc.code, "Token refresh failed") from exc
+            if status >= 400:
+                raise SpotifyAPIError(status, "Token refresh failed")
 
+            data = json.loads(raw.decode("utf-8"))
             self.access_token = data["access_token"]
             if data.get("refresh_token"):
                 self.refresh_token = data["refresh_token"]
@@ -238,43 +393,45 @@ class SpotifyClient:
         payload = json.dumps(body).encode("utf-8") if body is not None else None
 
         for attempt in range(max_rate_retries + 1):
+            self._rate_gate.wait_if_needed()
             token_used = self.access_token
             headers = {"Authorization": f"Bearer {token_used}"}
             if payload is not None:
                 headers["Content-Type"] = "application/json"
 
-            req = urllib.request.Request(url, data=payload, method=method, headers=headers)
-            try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    raw = resp.read()
-                    if not raw:
-                        return {}
-                    return json.loads(raw.decode("utf-8"))
-            except urllib.error.HTTPError as exc:
-                try:
-                    if exc.code == 401 and retry_auth:
-                        self.refresh_access_token(failed_token=token_used)
-                        return self._request(
-                            method,
-                            url,
-                            body=body,
-                            retry_auth=False,
-                            max_rate_retries=max_rate_retries,
-                        )
-                    if exc.code == 429 and attempt < max_rate_retries:
-                        retry_after = float(exc.headers.get("Retry-After", "1"))
-                        time.sleep(max(retry_after, 0.1))
-                        continue
+            status, reason, resp_headers, raw = self._pool.request(
+                method, url, body=payload, headers=headers
+            )
+            if 200 <= status < 300:
+                if not raw:
+                    return {}
+                return json.loads(raw.decode("utf-8"))
 
-                    err_msg = exc.reason or "HTTP error"
-                    try:
-                        err_body = json.loads(exc.read().decode("utf-8"))
-                        err_msg = err_body.get("error", {}).get("message", err_msg)
-                    except Exception:
-                        pass
-                    raise SpotifyAPIError(exc.code, str(err_msg)) from exc
-                finally:
-                    exc.close()
+            if status == 401 and retry_auth:
+                self.refresh_access_token(failed_token=token_used)
+                return self._request(
+                    method,
+                    url,
+                    body=body,
+                    retry_auth=False,
+                    max_rate_retries=max_rate_retries,
+                )
+
+            if status == 429 and attempt < max_rate_retries:
+                try:
+                    retry_after = float(resp_headers.get("retry-after", "1"))
+                except ValueError:
+                    retry_after = 1.0
+                self._rate_gate.trigger(retry_after)
+                continue
+
+            err_msg = reason or "HTTP error"
+            try:
+                err_body = json.loads(raw.decode("utf-8"))
+                err_msg = err_body.get("error", {}).get("message", err_msg)
+            except Exception:
+                pass
+            raise SpotifyAPIError(status, str(err_msg))
 
         raise SpotifyAPIError(429, "Exceeded rate-limit retries")
 
@@ -289,7 +446,7 @@ class SpotifyClient:
         return self._request("GET", f"{SPOTIFY_API_BASE}/artists/{artist_id}")
 
     def get_artist_albums(
-        self, artist_id: str, max_workers: int = 5
+        self, artist_id: str, max_workers: int = 6
     ) -> list[dict[str, Any]]:
         """Fetch all albums, singles, and appearances for an artist in parallel."""
         limit = 10
@@ -321,20 +478,20 @@ class SpotifyClient:
     def _fetch_album_chunk(self, chunk: list[str]) -> list[dict[str, Any]]:
         ids_param = ",".join(chunk)
         data = self._request("GET", f"{SPOTIFY_API_BASE}/albums?ids={ids_param}")
-        albums = [a for a in data.get("albums", []) if a]
-        for album in albums:
-            tracks_obj = album.get("tracks") or {}
-            next_url = tracks_obj.get("next")
-            while next_url:
-                page = self._request("GET", next_url)
-                tracks_obj.setdefault("items", []).extend(page.get("items", []))
-                next_url = page.get("next")
-        return albums
+        return [a for a in data.get("albums", []) if a]
+
+    def _fetch_album_tracks_page(
+        self, album_id: str, offset: int, limit: int
+    ) -> dict[str, Any]:
+        qs = urllib.parse.urlencode({"offset": offset, "limit": limit})
+        return self._request(
+            "GET", f"{SPOTIFY_API_BASE}/albums/{album_id}/tracks?{qs}"
+        )
 
     def get_albums_batch(
-        self, album_ids: list[str], max_workers: int = 5
+        self, album_ids: list[str], max_workers: int = 6
     ) -> list[dict[str, Any]]:
-        """Fetch full album objects (20 per request) in parallel."""
+        """Fetch full album objects (20 per request) and paginate large albums in parallel."""
         if not album_ids:
             return []
         chunks = [album_ids[i : i + 20] for i in range(0, len(album_ids), 20)]
@@ -342,6 +499,38 @@ class SpotifyClient:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             for batch in executor.map(self._fetch_album_chunk, chunks):
                 results.extend(batch)
+
+        parallel_tasks: list[tuple[int, int, int, str]] = []
+        for idx, album in enumerate(results):
+            tracks_obj = album.get("tracks") or {}
+            next_url = tracks_obj.get("next")
+            if not next_url:
+                continue
+
+            items = tracks_obj.setdefault("items", [])
+            total = tracks_obj.get("total")
+            album_id = album.get("id")
+            if total is not None and album_id:
+                limit = min(int(tracks_obj.get("limit") or 50), 50)
+                for offset in range(len(items), int(total), limit):
+                    parallel_tasks.append((idx, offset, limit, album_id))
+            else:
+                while next_url:
+                    page = self._request("GET", next_url)
+                    items.extend(page.get("items", []))
+                    next_url = page.get("next")
+
+        if parallel_tasks:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                pages = list(
+                    executor.map(
+                        lambda t: self._fetch_album_tracks_page(t[3], t[1], t[2]),
+                        parallel_tasks,
+                    )
+                )
+            for (idx, _offset, _limit, _album_id), page in zip(parallel_tasks, pages):
+                results[idx]["tracks"]["items"].extend(page.get("items", []))
+
         return results
 
     def get_current_user(self) -> dict[str, Any]:
@@ -460,6 +649,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print structured JSON output",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=6,
+        help="Number of parallel worker threads for API requests (default: 6)",
+    )
     vis = parser.add_mutually_exclusive_group()
     vis.add_argument("--public", action="store_true", help="Make playlist public")
     vis.add_argument(
@@ -471,72 +666,84 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _run_cli(args: argparse.Namespace) -> int:
+    workers = max(1, int(getattr(args, "workers", 6)))
     client = SpotifyClient()
-    client.load_credentials()
+    try:
+        client.load_credentials()
 
-    if args.artist_id:
-        artist = client.get_artist(args.artist_id)
-    else:
-        candidates = client.search_artist(args.artist)
-        artist = _pick_artist(candidates, args.artist)
-        if not artist:
-            print(f"No Spotify artist found for: {args.artist}", file=sys.stderr)
-            return 1
+        if args.artist_id:
+            artist = client.get_artist(args.artist_id)
+        else:
+            candidates = client.search_artist(args.artist)
+            artist = _pick_artist(candidates, args.artist)
+            if not artist:
+                print(f"No Spotify artist found for: {args.artist}", file=sys.stderr)
+                return 1
 
-    artist_id = artist["id"]
-    artist_name = artist.get("name") or args.artist or artist_id
+        artist_id = artist["id"]
+        artist_name = artist.get("name") or args.artist or artist_id
 
-    album_summaries = client.get_artist_albums(artist_id)
-    unique_album_ids = list(dict.fromkeys(a["id"] for a in album_summaries if a.get("id")))
-    full_albums = client.get_albums_batch(unique_album_ids)
-    raw_tracks = _collect_album_tracks(full_albums)
-    final_tracks = filter_dedup_sort_tracks(raw_tracks, artist_id)
-
-    playlist_name = args.name or f"{artist_name} 전곡 (최신순, Inst 제외)"
-    summary: dict[str, Any] = {
-        "artist_id": artist_id,
-        "artist_name": artist_name,
-        "playlist_name": playlist_name,
-        "album_count": len(unique_album_ids),
-        "raw_track_count": len(raw_tracks),
-        "final_track_count": len(final_tracks),
-        "dry_run": bool(args.dry_run),
-        "playlist_id": None,
-        "playlist_url": None,
-        "playback_started": False,
-    }
-
-    if not args.dry_run:
-        user = client.get_current_user()
-        playlist = client.create_playlist(
-            user_id=user["id"],
-            name=playlist_name,
-            public=bool(args.public),
-            description=f"{artist_name} 전곡 (최신순, Inst 제외, 중복 제거)",
+        album_summaries = client.get_artist_albums(artist_id, max_workers=workers)
+        unique_album_ids = list(
+            dict.fromkeys(a["id"] for a in album_summaries if a.get("id"))
         )
-        playlist_id = playlist["id"]
-        uris = [t["uri"] for t in final_tracks if t.get("uri")]
-        client.add_playlist_items(playlist_id, uris)
-        summary["playlist_id"] = playlist_id
-        summary["playlist_url"] = (playlist.get("external_urls") or {}).get("spotify")
+        full_albums = client.get_albums_batch(unique_album_ids, max_workers=workers)
+        raw_tracks = _collect_album_tracks(full_albums)
+        final_tracks = filter_dedup_sort_tracks(raw_tracks, artist_id)
 
-        if not args.no_play and playlist.get("uri"):
-            summary["playback_started"] = client.start_playback(playlist["uri"])
+        playlist_name = args.name or f"{artist_name} 전곡 (최신순, Inst 제외)"
+        summary: dict[str, Any] = {
+            "artist_id": artist_id,
+            "artist_name": artist_name,
+            "playlist_name": playlist_name,
+            "album_count": len(unique_album_ids),
+            "raw_track_count": len(raw_tracks),
+            "final_track_count": len(final_tracks),
+            "dry_run": bool(args.dry_run),
+            "playlist_id": None,
+            "playlist_url": None,
+            "playback_started": False,
+        }
 
-    if args.json:
-        print(json.dumps(summary, ensure_ascii=False, indent=2))
-    else:
-        print(
-            f"[{artist_name}] albums={summary['album_count']} "
-            f"tracks={summary['final_track_count']}/{summary['raw_track_count']}"
-        )
-        if summary["playlist_url"]:
-            print(f"Playlist: {summary['playlist_name']} -> {summary['playlist_url']}")
-        if not args.dry_run and not args.no_play:
-            status = "started" if summary["playback_started"] else "skipped (no active device)"
-            print(f"Playback: {status}")
+        if not args.dry_run:
+            user = client.get_current_user()
+            playlist = client.create_playlist(
+                user_id=user["id"],
+                name=playlist_name,
+                public=bool(args.public),
+                description=f"{artist_name} 전곡 (최신순, Inst 제외, 중복 제거)",
+            )
+            playlist_id = playlist["id"]
+            uris = [t["uri"] for t in final_tracks if t.get("uri")]
+            client.add_playlist_items(playlist_id, uris)
+            summary["playlist_id"] = playlist_id
+            summary["playlist_url"] = (playlist.get("external_urls") or {}).get(
+                "spotify"
+            )
 
-    return 0
+            if not args.no_play and playlist.get("uri"):
+                summary["playback_started"] = client.start_playback(playlist["uri"])
+
+        if args.json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"[{artist_name}] albums={summary['album_count']} "
+                f"tracks={summary['final_track_count']}/{summary['raw_track_count']}"
+            )
+            if summary["playlist_url"]:
+                print(f"Playlist: {summary['playlist_name']} -> {summary['playlist_url']}")
+            if not args.dry_run and not args.no_play:
+                status = (
+                    "started"
+                    if summary["playback_started"]
+                    else "skipped (no active device)"
+                )
+                print(f"Playback: {status}")
+
+        return 0
+    finally:
+        client.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -546,10 +753,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.artist and not args.artist_id:
         parser.error("One of --artist or --artist-id is required.")
+    if args.workers < 1:
+        parser.error("--workers must be >= 1.")
 
     try:
         return _run_cli(args)
-    except (FileNotFoundError, SpotifyAPIError, urllib.error.URLError) as exc:
+    except (
+        FileNotFoundError,
+        SpotifyAPIError,
+        http.client.HTTPException,
+        OSError,
+    ) as exc:
         if args.json:
             print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         else:

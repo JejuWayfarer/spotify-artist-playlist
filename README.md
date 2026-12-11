@@ -9,8 +9,9 @@ Ultra-fast (1-3s) pure Python stdlib CLI and agent skill that builds a complete,
 기존 MCP 도구로 아티스트의 수십 개 앨범을 순차 조회하면 수백 번의 라운드트립으로 30~60초 이상 소요됩니다.  
 이 도구는 `~/.spotify-mcp/`의 기존 OAuth 자격 증명을 재사용하여 Spotify Web API를 직접 배치 호출합니다:
 - `GET /artists/{id}/albums?limit=10` 병렬 페이지네이션
-- `GET /albums?ids=...` (20개 앨범 단위 병렬 배치 조회)
+- `GET /albums?ids=...` (20개 앨범 단위 병렬 배치 조회 + 대형 앨범 트랙 병렬 페이지네이션)
 - `POST /playlists/{id}/tracks` (100곡 단위 청크 추가)
+- 스레드별 `http.client.HTTPSConnection` Keep-Alive 재사용 및 전역 429 `Retry-After` 백오프 게이트 (`_RateLimitGate`)
 
 ## 주요 기능 (Features)
 
@@ -48,6 +49,7 @@ python3 scripts/build_artist_playlist.py --artist "윤하" --dry-run --json
 - `--no-play`: 플레이리스트 생성 후 재생 생략
 - `--dry-run`: 플레이리스트를 생성하지 않고 필터/중복 제거 결과만 출력
 - `--public` / `--private`: 공개 여부 설정 (기본값: `--private`)
+- `--workers <N>`: 병렬 API 요청 워커 스레드 수 (기본값: `6`, 1 이상)
 - `--json`: JSON 형식 출력
 
 ## 테스트 실행 (Running Tests)

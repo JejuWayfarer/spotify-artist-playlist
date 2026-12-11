@@ -28,6 +28,7 @@ python3 ~/.gemini/config/skills/spotify-artist-playlist/scripts/build_artist_pla
 | `--no-play` | 플레이리스트만 생성하고 재생은 시작하지 않음 | 사용자가 "만들어만 줘", "재생은 하지 마"라고 한 경우 |
 | `--dry-run` | 플레이리스트를 생성하지 않고 앨범/트랙 수집·필터·중복 제거 결과만 확인 | 미리 곡 수나 동작을 검증할 때 |
 | `--public` / `--private` | 공개/비공개 설정 (기본값: `--private`) | 사용자가 공개 플레이리스트를 요청한 경우 |
+| `--workers <N>` | 병렬 API 워커 스레드 수 (기본값: `6`, Keep-Alive 및 전역 429 백오프 적용) | 다작 아티스트 수집 속도 조절 시 |
 | `--json` | 구조화된 JSON 출력 | 에이전트 실행 시 항상 권장 |
 
 ### 동명이인(Homonym) 처리

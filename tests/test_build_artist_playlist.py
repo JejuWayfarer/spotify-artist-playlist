@@ -1,13 +1,13 @@
 """Unit tests for scripts/build_artist_playlist.py."""
 
+import http.client
 import json
 import os
 import stat
 import sys
 import tempfile
+import threading
 import unittest
-import urllib.error
-from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -185,14 +185,55 @@ class TestFilterDedupSortTracks(unittest.TestCase):
         )
 
 
-def _mock_http_response(payload: dict | None, status: int = 200):
+def _mock_http_response(
+    payload: dict | None,
+    status: int = 200,
+    headers: dict[str, str] | None = None,
+    reason: str = "OK",
+):
     raw = json.dumps(payload).encode("utf-8") if payload is not None else b""
     resp = MagicMock()
     resp.status = status
+    resp.reason = reason
     resp.read.return_value = raw
-    resp.__enter__ = MagicMock(return_value=resp)
-    resp.__exit__ = MagicMock(return_value=False)
+    resp.will_close = False
+    resp_headers = list((headers or {}).items())
+    resp.getheaders.return_value = resp_headers
     return resp
+
+
+def _make_conn_factory(outcomes):
+    """Build a mock HTTPSConnection class whose instances yield queued responses or exceptions."""
+    queue = list(outcomes)
+    lock = threading.Lock()
+    created_conns = []
+    recorded_requests = []
+
+    def factory(host, port=None, timeout=20.0):
+        conn = MagicMock()
+        conn.host = host
+        conn.port = port
+        conn.timeout = timeout
+        conn._pending_outcome = None
+
+        def do_request(method, path, body=None, headers=None):
+            recorded_requests.append((host, method, path, body, headers or {}))
+            with lock:
+                conn._pending_outcome = queue.pop(0)
+
+        def do_getresponse():
+            outcome = conn._pending_outcome
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        conn.request.side_effect = do_request
+        conn.getresponse.side_effect = do_getresponse
+        with lock:
+            created_conns.append(conn)
+        return conn
+
+    return factory, created_conns, recorded_requests
 
 
 class TestSpotifyClient(unittest.TestCase):
@@ -231,19 +272,18 @@ class TestSpotifyClient(unittest.TestCase):
         client = bap.SpotifyClient(creds_dir=self.creds_dir)
         client.load_credentials()
 
-        err_401 = urllib.error.HTTPError(
-            url="https://api.spotify.com/v1/me",
-            code=401,
-            msg="Unauthorized",
-            hdrs={},
-            fp=BytesIO(b'{"error": {"status": 401, "message": "Expired"}}'),
+        err_401 = _mock_http_response(
+            {"error": {"status": 401, "message": "Expired"}},
+            status=401,
+            reason="Unauthorized",
         )
         refresh_resp = _mock_http_response(
             {"access_token": "new_access", "expires_in": 3600}
         )
         me_resp = _mock_http_response({"id": "user_123"})
 
-        with patch("urllib.request.urlopen", side_effect=[err_401, refresh_resp, me_resp]):
+        factory, _conns, _reqs = _make_conn_factory([err_401, refresh_resp, me_resp])
+        with patch("http.client.HTTPSConnection", side_effect=factory):
             me = client.get_current_user()
 
         self.assertEqual(me["id"], "user_123")
@@ -257,60 +297,98 @@ class TestSpotifyClient(unittest.TestCase):
         client = bap.SpotifyClient(creds_dir=self.creds_dir)
         client.load_credentials()
 
-        err_429 = urllib.error.HTTPError(
-            url="https://api.spotify.com/v1/me",
-            code=429,
-            msg="Too Many Requests",
-            hdrs={"Retry-After": "2"},
-            fp=BytesIO(b'{"error": {"status": 429, "message": "Rate limit"}}'),
+        err_429 = _mock_http_response(
+            {"error": {"status": 429, "message": "Rate limit"}},
+            status=429,
+            headers={"Retry-After": "2"},
+            reason="Too Many Requests",
         )
         me_resp = _mock_http_response({"id": "user_123"})
 
-        with patch("urllib.request.urlopen", side_effect=[err_429, me_resp]), patch(
-            "time.sleep"
-        ) as mock_sleep:
+        factory, _conns, _reqs = _make_conn_factory([err_429, me_resp])
+        with patch("http.client.HTTPSConnection", side_effect=factory), patch(
+            "random.uniform", return_value=0.1
+        ), patch("time.sleep") as mock_sleep:
             me = client.get_current_user()
 
         self.assertEqual(me["id"], "user_123")
-        mock_sleep.assert_called_once_with(2.0)
+        mock_sleep.assert_called_once()
+        self.assertAlmostEqual(mock_sleep.call_args.args[0], 2.1, delta=0.05)
+
+    def test_rate_limit_gate_shares_cooldown_across_threads(self):
+        gate = bap._RateLimitGate(jitter_range=(0.1, 0.1))
+        with patch("time.sleep") as mock_sleep:
+            gate.trigger(1.5)
+            t1 = threading.Thread(target=gate.wait_if_needed)
+            t2 = threading.Thread(target=gate.wait_if_needed)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+
+        self.assertEqual(mock_sleep.call_count, 2)
+        for call in mock_sleep.call_args_list:
+            self.assertGreater(call.args[0], 1.4)
+            self.assertLessEqual(call.args[0], 1.65)
+
+    def test_keep_alive_reuses_connection_and_reconnects_on_remote_disconnected(self):
+        client = bap.SpotifyClient(creds_dir=self.creds_dir)
+        client.load_credentials()
+
+        resp1 = _mock_http_response({"id": "user_1"})
+        resp2 = _mock_http_response({"id": "user_2"})
+        resp3 = _mock_http_response({"id": "user_3"})
+        factory, conns, _reqs = _make_conn_factory(
+            [resp1, resp2, http.client.RemoteDisconnected("closed"), resp3]
+        )
+        with patch("http.client.HTTPSConnection", side_effect=factory):
+            self.assertEqual(client.get_current_user()["id"], "user_1")
+            self.assertEqual(client.get_current_user()["id"], "user_2")
+            self.assertEqual(len(conns), 1)
+            self.assertEqual(client.get_current_user()["id"], "user_3")
+            self.assertEqual(len(conns), 2)
+            conns[0].close.assert_called_once()
+
+        client.close()
 
     def test_add_playlist_items_chunks_100(self):
         client = bap.SpotifyClient(creds_dir=self.creds_dir)
         client.load_credentials()
         uris = [f"spotify:track:{i}" for i in range(250)]
 
-        with patch(
-            "urllib.request.urlopen",
-            side_effect=[
+        factory, _conns, reqs = _make_conn_factory(
+            [
                 _mock_http_response({"snapshot_id": "s1"}),
                 _mock_http_response({"snapshot_id": "s2"}),
                 _mock_http_response({"snapshot_id": "s3"}),
-            ],
-        ) as mock_open:
+            ]
+        )
+        with patch("http.client.HTTPSConnection", side_effect=factory):
             client.add_playlist_items("pl_1", uris)
 
-        self.assertEqual(mock_open.call_count, 3)
-        chunk_sizes = [
-            len(json.loads(call.args[0].data.decode("utf-8"))["uris"])
-            for call in mock_open.call_args_list
-        ]
+        self.assertEqual(len(reqs), 3)
+        chunk_sizes = [len(json.loads(req[3].decode("utf-8"))["uris"]) for req in reqs]
         self.assertEqual(chunk_sizes, [100, 100, 50])
 
     def test_start_playback_graceful_when_no_device(self):
         client = bap.SpotifyClient(creds_dir=self.creds_dir)
         client.load_credentials()
 
-        with patch(
-            "urllib.request.urlopen",
-            return_value=_mock_http_response({"devices": []}),
-        ):
+        factory, _conns, _reqs = _make_conn_factory(
+            [_mock_http_response({"devices": []})]
+        )
+        with patch("http.client.HTTPSConnection", side_effect=factory):
             started = client.start_playback("spotify:playlist:pl_1")
 
         self.assertFalse(started)
 
-    def test_get_albums_batch_paginates_large_album(self):
+    def test_get_albums_batch_paginates_large_album_in_parallel(self):
         client = bap.SpotifyClient(creds_dir=self.creds_dir)
         client.load_credentials()
+
+        first_50 = [{"name": f"T{i}", "uri": f"u{i}"} for i in range(50)]
+        next_50 = [{"name": f"T{i}", "uri": f"u{i}"} for i in range(50, 100)]
+        last_20 = [{"name": f"T{i}", "uri": f"u{i}"} for i in range(100, 120)]
 
         batch_resp = _mock_http_response(
             {
@@ -319,25 +397,40 @@ class TestSpotifyClient(unittest.TestCase):
                         "id": "alb_1",
                         "release_date": "2024-01-01",
                         "tracks": {
-                            "items": [{"name": "T1", "uri": "u1"}],
+                            "items": first_50,
+                            "limit": 50,
+                            "total": 120,
                             "next": "https://api.spotify.com/v1/albums/alb_1/tracks?offset=50&limit=50",
                         },
                     }
                 ]
             }
         )
-        page2_resp = _mock_http_response(
-            {
-                "items": [{"name": "T2", "uri": "u2"}],
-                "next": None,
-            }
+        page_50 = _mock_http_response(
+            {"items": next_50, "limit": 50, "total": 120, "next": "https://api.spotify.com/v1/albums/alb_1/tracks?offset=100&limit=50"}
+        )
+        page_100 = _mock_http_response(
+            {"items": last_20, "limit": 50, "total": 120, "next": None}
         )
 
-        with patch("urllib.request.urlopen", side_effect=[batch_resp, page2_resp]):
-            albums = client.get_albums_batch(["alb_1"])
+        def fake_request(method, url, body=None, retry_auth=True, max_rate_retries=3):
+            if "albums?ids=" in url:
+                return json.loads(batch_resp.read().decode("utf-8"))
+            if "offset=50" in url:
+                return json.loads(page_50.read().decode("utf-8"))
+            if "offset=100" in url:
+                return json.loads(page_100.read().decode("utf-8"))
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch.object(client, "_request", side_effect=fake_request):
+            albums = client.get_albums_batch(["alb_1"], max_workers=4)
 
         self.assertEqual(len(albums), 1)
-        self.assertEqual(len(albums[0]["tracks"]["items"]), 2)
+        items = albums[0]["tracks"]["items"]
+        self.assertEqual(len(items), 120)
+        self.assertEqual(items[0]["uri"], "u0")
+        self.assertEqual(items[50]["uri"], "u50")
+        self.assertEqual(items[119]["uri"], "u119")
 
     def test_get_artist_albums_parallel_limit_10(self):
         client = bap.SpotifyClient(creds_dir=self.creds_dir)
@@ -349,10 +442,20 @@ class TestSpotifyClient(unittest.TestCase):
         page1 = _mock_http_response(
             {"items": [{"id": "a10"}, {"id": "a11"}], "total": 12}
         )
-        with patch("urllib.request.urlopen", side_effect=[page0, page1]):
+        factory, _conns, _reqs = _make_conn_factory([page0, page1])
+        with patch("http.client.HTTPSConnection", side_effect=factory):
             albums = client.get_artist_albums("art_1")
 
         self.assertEqual([a["id"] for a in albums], [f"a{i}" for i in range(12)])
+
+    def test_post_does_not_retry_on_disconnect(self):
+        pool = bap._ConnectionPool()
+        conn = MagicMock()
+        conn.request.side_effect = http.client.RemoteDisconnected("closed")
+        with patch("http.client.HTTPSConnection", return_value=conn):
+            with self.assertRaises(http.client.RemoteDisconnected):
+                pool.request("POST", "https://api.spotify.com/v1/playlists/1/tracks", body=b"{}")
+        self.assertEqual(conn.request.call_count, 1)
 
 
 class TestPickArtistAndCLI(unittest.TestCase):
@@ -377,6 +480,29 @@ class TestPickArtistAndCLI(unittest.TestCase):
         with patch.object(bap.SpotifyClient, "load_credentials", side_effect=FileNotFoundError("missing creds")):
             rc = bap.main(["--artist", "IU", "--json"])
         self.assertEqual(rc, 1)
+
+    def test_workers_flag_default_custom_and_validation(self):
+        parser = bap._build_parser()
+        default_args = parser.parse_args(["--artist", "IU"])
+        self.assertEqual(default_args.workers, 6)
+
+        with self.assertRaises(SystemExit):
+            bap.main(["--artist", "IU", "--workers", "0"])
+
+        with patch.object(bap.SpotifyClient, "load_credentials"), patch.object(
+            bap.SpotifyClient,
+            "get_artist",
+            return_value={"id": "art_1", "name": "IU"},
+        ), patch.object(
+            bap.SpotifyClient, "get_artist_albums", return_value=[{"id": "alb_1"}]
+        ) as mock_get_albums, patch.object(
+            bap.SpotifyClient, "get_albums_batch", return_value=[]
+        ) as mock_get_batch:
+            rc = bap.main(["--artist-id", "art_1", "--dry-run", "--workers", "10"])
+
+        self.assertEqual(rc, 0)
+        mock_get_albums.assert_called_once_with("art_1", max_workers=10)
+        mock_get_batch.assert_called_once_with(["alb_1"], max_workers=10)
 
 
 if __name__ == "__main__":
